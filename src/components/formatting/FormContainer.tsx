@@ -7,6 +7,8 @@ interface FormProps {
     onSubmit: EventHandler<any>;
     formName: string;
     submitText: string;
+    /** Leaves out the submit button when there's nothing to submit yet. */
+    hideSubmit?: boolean;
     isLoading: boolean;
     errorMessage: string | undefined | null;
     /** Short code identifying which API call failed (see util/apiError.ts) — shown so a delegate can report it and we can trace it straight to the failing endpoint. */
@@ -43,7 +45,7 @@ function FormContainer(props: FormProps) {
                         <div className="flex justify-center py-2s">
                             <LoadingCircle />
                         </div>
-                    ) : (
+                    ) : props.hideSubmit ? null : (
                         // submit
                         <div className={`my-4 lg:my-6`}>
                             <InteractiveButton

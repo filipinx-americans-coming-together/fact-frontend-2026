@@ -7,7 +7,7 @@ import TextInput from "@/components/ui/TextInput";
 import WorkshopSelect from "@/components/ui/WorkshopSelect";
 
 import { registrationProps, useRegister } from "@/hooks/api/useRegister";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 
 import { useRequestEmailVerification } from "@/hooks/api/useRequestEmailVerification";
 import { useVerifyEmail } from "@/hooks/api/useVerifyEmail";
@@ -18,7 +18,7 @@ import Script from "next/script";
 import LinkButton from "@/components/ui/LinkButton";
 import LoadingCircle from "@/components/icons/LoadingCircle";
 import { useUser } from "@/hooks/api/useUser";
-import { useVerifyPayment } from "@/hooks/api/useVerifyPayment";
+import { useVerifyPayment, type VerifyPaymentResult } from "@/hooks/api/useVerifyPayment";
 import InteractiveButton from "@/components/ui/InteractiveButton";
 import { PiArrowElbowRightDownBold } from "react-icons/pi";
 import { API_URL } from "@/util/constants";
@@ -139,6 +139,9 @@ function RegisterForm() {
     const pickerSessions = session3Open || performerActSession === 2 ? [1, 2, 3] : [1, 2];
     const [editingPicks, setEditingPicks] = useState(false);
     const [pickError, setPickError] = useState<string | null>(null);
+    // Agreed before saving, so always before paying. Saved picks mean they
+    // already agreed.
+    const [agreedToTerms, setAgreedToTerms] = useState(false);
     const picksReady = picksAreReady(picks, session3Open ? [1, 2, 3] : [1, 2]);
     const showPicker = !picksReady || editingPicks;
     // Once open, checkout stays mounted and is only hidden: unmounting it
@@ -159,7 +162,7 @@ function RegisterForm() {
     });
 
     useEffect(() => {
-        if (isSuccess) {
+        if (isSuccess || user?.registration?.length) {
             if (userEmail) {
                 try {
                     localStorage.removeItem(orderStorageKey(userEmail));
@@ -167,7 +170,7 @@ function RegisterForm() {
             }
             router.push("/my-fact/dashboard");
         }
-    }, [isSuccess])
+    }, [isSuccess, user])
 
     // Restore an order placed earlier (reload, closed tab, failed verify) so
     // the checkout stays locked instead of inviting a second purchase.
@@ -185,6 +188,7 @@ function RegisterForm() {
 
     useEffect(() => {
         if (picksReady) setCheckoutOpened(true);
+        if (picks.length) setAgreedToTerms(true);
         // Performers get a different ticket, so remember that after a reload.
         if (picks.some((pick) => pick.title === TECH_TIME_TITLE)) setIsPerformer(true);
     }, [picks, picksReady]);
@@ -199,19 +203,32 @@ function RegisterForm() {
             setPickError("Pick a workshop for each session.");
             return;
         }
+        if (!agreedToTerms) {
+            setPickError("Agree to the terms and conditions.");
+            return;
+        }
         setPickError(null);
         savePicks(ids, { onSuccess: () => setEditingPicks(false) });
     };
 
+    // An order this browser saw but never got confirmed (closed tab, dropped
+    // connection) is retried once on the next visit.
+    const verifyStarted = useRef(false);
+    useEffect(() => {
+        if (checkoutReady && !isPaid && orderId && !verifyStarted.current) verifyOrder(orderId);
+    }, [checkoutReady, isPaid, orderId]);
+
     // Verifies the order server-side (POST /registration/verify-payment/)
     // — payment_status is never set by anything the browser says, only by
-    // the backend confirming the order with Eventbrite itself. A failure
+    // the backend confirming the order with Eventbrite itself, which also
+    // registers the delegate for their saved workshops. A failure
     // here does NOT reopen checkout: the order ID is kept and verification
     // is retried when the delegate presses Register.
     // linking: the delegate typed in an existing order number instead of
     // checking out here. It only counts as their order once verified, and a
     // failure shows the backend's reason next to the order-number input.
-    const verifyOrder = async (id: string, linking = false): Promise<boolean> => {
+    const verifyOrder = async (id: string, linking = false): Promise<VerifyPaymentResult | null> => {
+        verifyStarted.current = true;
         try {
             const result = await verifyPaymentAsync(id);
             if (linking) setOrderId(id);
@@ -219,13 +236,20 @@ function RegisterForm() {
             setVerifiedTicketType(result.ticket_type);
             if (result.ticket_type === NO_WORKSHOPS_TICKET_TYPE) {
                 setClientError(wrongTicketMessage(id));
-                return false;
+                return null;
             }
-            return true;
+            // Once registered, the refreshed user sends them to the dashboard.
+            if (!result.registered && result.registration_problem) {
+                setClientError(
+                    `We have received your payment! Don't purchase again. ${result.registration_problem}. ` +
+                    `Check your workshops above, then press "Register".`
+                );
+            }
+            return result;
         } catch (e: any) {
             if (linking) {
                 setLinkError(e?.message || "Could not verify that order with Eventbrite.");
-                return false;
+                return null;
             }
             setClientError(
                 `We have received your payment! Don't purchase again. Press "Register" to retry, ` +
@@ -233,7 +257,7 @@ function RegisterForm() {
                 `Reason: ${e?.message || "Could not verify your payment with Eventbrite."}`
             );
             setClientErrorCode(e instanceof ApiError ? e.code : undefined);
-            return false;
+            return null;
         }
     };
 
@@ -277,9 +301,6 @@ function RegisterForm() {
         if (userError) {
             router.push("/my-fact/login")
         }
-        if (user?.registration?.length) {
-            router.push("/my-fact/dashboard")
-        }
     }, [userError, user])
     
     useEffect(() => {
@@ -316,7 +337,12 @@ function RegisterForm() {
                             );
                             return;
                         }
-                        if (!(await verifyOrder(orderId))) return;
+                        const result = await verifyOrder(orderId);
+                        if (!result) return;
+                        // Already settled from the saved picks, unless they
+                        // have since changed them in the menus.
+                        if (!showPicker && (result.registered || result.registration_problem)) return;
+                        setClientError(null);
                     }
 
                     const ids = showPicker ? collectPickIds(formData, pickerSessions) : picksToIds(picks);
@@ -327,6 +353,9 @@ function RegisterForm() {
 
                     register({ f_name : user?.user.first_name, l_name: user?.user.last_name, email: user?.user.email, ...ids } as registrationProps);
                 }}
+                // Paying registers people. The button is only for finishing by
+                // hand when that didn't work, or when nothing was saved.
+                hideSubmit={!isPaid && !orderId}
                 isLoading={isPending || verifyPending}
                 errorMessage={clientError || error?.message}
                 errorCode={clientErrorCode || getErrorCode(error)}
@@ -411,6 +440,107 @@ function RegisterForm() {
                             <p className="text-sm">Session 3 workshops are full. Registration for Session 1 & 2 workshops is available at a discounted price.</p>
                         )}
 
+                        <div className="static flex items-start gap-1">
+                            <div>
+                            <input
+                                className="relative top-1"
+                                required
+                                type="checkbox"
+                                id="terms-conditions"
+                                checked={agreedToTerms}
+                                onChange={(e) => setAgreedToTerms(e.target.checked)}
+                            />
+                            </div>
+                            <span>
+                                <p className="mb-2 lg:mb-4">
+                                    By checking this box, I affirm that I agree to
+                                    the following terms and conditions:{" "}
+                                    <span className="text-red-600">*</span>
+                                </p>
+                                <div className="text-xs">
+                                    <p>
+                                        I. I am a registered student of a college or
+                                        university with proof of ID or student
+                                        enrollment.
+                                    </p>
+                                    <p>
+                                        II. I am responsible for any self-inflicted
+                                        loss, theft or damage of my person, personal
+                                        valuables, or FACT Conference facilities,
+                                        vendors, and furniture and therefore am
+                                        liable for any missing belongings or costs
+                                        incurred to repair any damage.
+                                    </p>
+                                    <p>
+                                        III. I understand that there may be
+                                        reactions to sensitive material discussed
+                                        and that I am allowed to leave any space
+                                        where I no longer feel comfortable in at any
+                                        time.
+                                    </p>
+                                    <p>
+                                        IV. I allow myself to be included in photos, videos, and livestreams taken by FACTographers during the event for promotional purposes. If I feel uncomfortable with this, I will promptly inform the FACTographer.
+
+                                    </p>
+                                    <p>
+                                        V. I am responsible for all payments made
+                                        for food, drink, parking, or Palengke
+                                        purchases during the duration of the
+                                        conference.
+                                    </p>
+                                    <p>
+                                        VI. If I would like to rescind my registration, I must submit a request for a refund by October 11th.
+                                    </p>
+                                    <p>
+                                        VII. PSA does not associate with contraband
+                                        material such as alcohol, nicotine products,
+                                        or other drug related items. Therefore, I
+                                        will not bring any contraband material to
+                                        any FACT-related event during the
+                                        conference.
+                                    </p>
+                                    <p>
+                                        VIII. I agree to follow all policies of the
+                                        University of Illinois at Urbana-Champaign
+                                        and its campus facilities that are outlined
+                                        via their respective websites.
+                                    </p>
+                                    <p>
+                                        IX. My data and information will be used
+                                        solely for administering my participation in
+                                        this event and acting as a source of contact
+                                        for conference-related alerts and
+                                        notifications. All payment information will
+                                        be protected.
+                                    </p>
+                                    <p>
+                                        X. PSA is committed to providing a safe, productive, and welcoming environment to all participants, including staff, vendors, guests, facilitators, and delegates. PSA has no tolerance for any form of discrimination, harassment, or bullying in any form at FACT-related events. Participants are expected to adhere to these principles and respect the rights of others.
+                                    </p>
+                                    <p className="ml-8">
+                                        a. If you are a witness or are subject to
+                                        unacceptable behavior, please report to any
+                                        PSA, FACT, or trusted organization leader,
+                                        who will assist in resolving the issue and
+                                        escorting out any individuals disrupting the
+                                        safe environment FACT aims to foster.
+                                    </p>
+                                    <p>
+                                        XI. PSA FACT reserves the right to change,
+                                        amend, add or remove any of the above Terms
+                                        & Conditions in its sole discretion and
+                                        without prior notice. If one or more of the
+                                        conditions outlined in these Terms &
+                                        Conditions should become invalid, the
+                                        remaining conditions will continue to be
+                                        valid and apply. These Terms & Conditions
+                                        apply to all event participants (attendees,
+                                        speakers, sponsors, exhibitors).
+                                    </p>
+                                </div>
+                            </span>
+
+                        </div>
+
                         {/* After paying, Register sends the menus' picks itself. */}
                         {!checkoutLocked && (
                             <div className="w-full flex flex-col items-center gap-2 text-center">
@@ -430,111 +560,13 @@ function RegisterForm() {
                     </>
                 )}
 
-                <div className="static flex items-start gap-1">
-                    <div>
-                    <input
-                        className="relative top-1"
-                        required
-                        type="checkbox"
-                        id="terms-conditions"
-                    />
-                    </div>
-                    <span>
-                        <p className="mb-2 lg:mb-4">
-                            By checking this box, I affirm that I agree to
-                            the following terms and conditions:{" "}
-                            <span className="text-red-600">*</span>
-                        </p>
-                        <div className="text-xs">
-                            <p>
-                                I. I am a registered student of a college or
-                                university with proof of ID or student
-                                enrollment.
-                            </p>
-                            <p>
-                                II. I am responsible for any self-inflicted
-                                loss, theft or damage of my person, personal
-                                valuables, or FACT Conference facilities,
-                                vendors, and furniture and therefore am
-                                liable for any missing belongings or costs
-                                incurred to repair any damage.
-                            </p>
-                            <p>
-                                III. I understand that there may be
-                                reactions to sensitive material discussed
-                                and that I am allowed to leave any space
-                                where I no longer feel comfortable in at any
-                                time.
-                            </p>
-                            <p>
-                                IV. I allow myself to be included in photos, videos, and livestreams taken by FACTographers during the event for promotional purposes. If I feel uncomfortable with this, I will promptly inform the FACTographer.
-
-                            </p>
-                            <p>
-                                V. I am responsible for all payments made
-                                for food, drink, parking, or Palengke
-                                purchases during the duration of the
-                                conference.
-                            </p>
-                            <p>
-                                VI. If I would like to rescind my registration, I must submit a request for a refund by October 11th.
-                            </p>
-                            <p>
-                                VII. PSA does not associate with contraband
-                                material such as alcohol, nicotine products,
-                                or other drug related items. Therefore, I
-                                will not bring any contraband material to
-                                any FACT-related event during the
-                                conference.
-                            </p>
-                            <p>
-                                VIII. I agree to follow all policies of the
-                                University of Illinois at Urbana-Champaign
-                                and its campus facilities that are outlined
-                                via their respective websites.
-                            </p>
-                            <p>
-                                IX. My data and information will be used
-                                solely for administering my participation in
-                                this event and acting as a source of contact
-                                for conference-related alerts and
-                                notifications. All payment information will
-                                be protected.
-                            </p>
-                            <p>
-                                X. PSA is committed to providing a safe, productive, and welcoming environment to all participants, including staff, vendors, guests, facilitators, and delegates. PSA has no tolerance for any form of discrimination, harassment, or bullying in any form at FACT-related events. Participants are expected to adhere to these principles and respect the rights of others.
-                            </p>
-                            <p className="ml-8">
-                                a. If you are a witness or are subject to
-                                unacceptable behavior, please report to any
-                                PSA, FACT, or trusted organization leader,
-                                who will assist in resolving the issue and
-                                escorting out any individuals disrupting the
-                                safe environment FACT aims to foster.
-                            </p>
-                            <p>
-                                XI. PSA FACT reserves the right to change,
-                                amend, add or remove any of the above Terms
-                                & Conditions in its sole discretion and
-                                without prior notice. If one or more of the
-                                conditions outlined in these Terms &
-                                Conditions should become invalid, the
-                                remaining conditions will continue to be
-                                valid and apply. These Terms & Conditions
-                                apply to all event participants (attendees,
-                                speakers, sponsors, exhibitors).
-                            </p>
-                        </div>
-                    </span>
-
-                </div>
                     {checkoutLocked && (
                         <div className="w-full max-w-md mx-auto flex flex-col items-center gap-2 text-center p-4 rounded-lg" style={{ border: "1px solid var(--hairline-on-light)" }}>
                             <p className="font-bold">
                                 Payment Received{orderId ? `: Order #${orderId}` : ""}
                             </p>
                             {verifyPending ? (
-                                <p className="text-sm text-[var(--ink-on-light-dim)]">Verifying your payment with Eventbrite...</p>
+                                <p className="text-sm text-[var(--ink-on-light-dim)]">Confirming your payment and registering you...</p>
                             ) : hasNoWorkshopsTicket ? (
                                 <p className="text-sm text-red-600">{wrongTicketMessage(orderId)}</p>
                             ) : isPaid ? (
@@ -570,7 +602,7 @@ function RegisterForm() {
                     {!checkoutLocked && checkoutReady && !showExistingOrders && checkoutOpened && <div className="w-full" style={showPicker ? { display: "none" } : undefined}>
                     <div className="font-bold text-center">Checkout</div>
                     <br/>
-                    <div className="text-center text-sm font-[550]">Note: you must press the Register button at the bottom of the page after completing checkout for your registration to be processed.</div>
+                    <div className="text-center text-sm font-[550]">You&apos;ll be registered automatically once you pay. Stay on this page until you see your dashboard.</div>
                     <br/>
                     <TicketTypeChoice
                         isPerformer={isPerformer}

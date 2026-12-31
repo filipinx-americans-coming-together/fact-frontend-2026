@@ -23,7 +23,7 @@ export default function SavedPicksPanel({ picks, onChange }: SavedPicksPanelProp
                 ))}
             </ul>
             <p className="text-sm text-[var(--ink-on-light-dim)]">
-                You can leave this page and come back to them. Your seats aren&apos;t reserved until you finish registering.
+                You can leave this page and come back to them. Your seats aren&apos;t reserved until your payment goes through.
             </p>
             <button type="button" onClick={onChange} className="text-sm underline hover:text-[var(--violet-800)]">
                 Change workshops

@@ -41,7 +41,7 @@ const pick = (id: number, problem: string | null = null) => {
   return { session: w.session, workshop_id: id, title: w.title, problem };
 };
 
-let server: { picks: any[]; paid: boolean; session3Full: boolean; putError: null | { status: number; message: string } };
+let server: { picks: any[]; paid: boolean; registered: boolean; verifyError: boolean; fillsUp: number | null; session3Full: boolean; putError: null | { status: number; message: string } };
 let requests: { method: string; path: string; body: any }[];
 
 function fakeFetch(url: string, init: any = {}) {
@@ -57,7 +57,8 @@ function fakeFetch(url: string, init: any = {}) {
   };
 
   if (path === '/csrf/') return json({});
-  if (path === '/registration/delegates/me/') return json(me);
+  if (path === '/registration/delegates/me/')
+    return json({ ...me, registration: server.registered ? [{ fields: { delegate: 1, workshop: 11 } }] : [] });
   if (path === '/registration/delegates/me/picks/') {
     if (method === 'PUT') {
       if (server.putError) return json({ message: server.putError.message }, server.putError.status);
@@ -69,7 +70,14 @@ function fakeFetch(url: string, init: any = {}) {
   if (path === '/registration/delegate-status/')
     return json({ is_authenticated: true, payment_status: server.paid ? 'paid' : 'unpaid', ticket_type: server.paid ? 'bundle' : null });
   if (path === '/registration/find-my-order/') return json({ already_paid: false, orders: [] });
-  if (path === '/registration/verify-payment/') { server.paid = true; return json({ payment_status: 'paid', ticket_type: 'bundle' }); }
+  if (path === '/registration/verify-payment/') {
+    if (server.verifyError) return json({ message: 'Could not verify order with Eventbrite' }, 503);
+    server.paid = true;
+    server.picks = server.picks.map((p) => (p.workshop_id === server.fillsUp ? pick(p.workshop_id, `${p.title} is full`) : p));
+    const problem = server.picks.find((p) => p.problem)?.problem ?? null;
+    server.registered = server.picks.length > 0 && !problem;
+    return json({ payment_status: 'paid', ticket_type: 'bundle', registered: server.registered, registration_problem: problem });
+  }
   if (path === '/fact-admin/flags/workshop-3-full/') return json([{ fields: { label: 'workshop-3-full', value: server.session3Full } }]);
   if (path.startsWith('/fact-admin/flags/')) return json([{ fields: { label: 'x', value: true } }]);
   if (path === '/registration/workshops/')
@@ -85,14 +93,21 @@ async function choose(session: number, title: string) {
   fireEvent.click(field.querySelector('input:not([type=radio]), button') as HTMLElement);
   fireEvent.click(await screen.findByText(new RegExp(title)));
 }
-const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save my workshops' }));
+const agree = () => {
+  const box = document.getElementById('terms-conditions') as HTMLInputElement;
+  if (!box.checked) fireEvent.click(box);
+};
+const saveOnly = () => fireEvent.click(screen.getByRole('button', { name: 'Save my workshops' }));
+const save = () => { agree(); saveOnly(); };
+const verifies = () => requests.filter((r) => r.path === '/registration/verify-payment/');
+const pay = () => act(async () => checkout.complete!({ orderId: '555' }));
 const submit = () => fireEvent.submit(document.querySelector('form')!);
 const puts = () => requests.filter((r) => r.method === 'PUT');
 const registrations = () => requests.filter((r) => r.path === '/registration/delegates/');
 
 describe('Register: saving workshops before payment', () => {
   beforeEach(() => {
-    server = { picks: [], paid: false, session3Full: false, putError: null };
+    server = { picks: [], paid: false, registered: false, verifyError: false, fillsUp: null, session3Full: false, putError: null };
     requests = [];
     checkout.mounts = 0;
     localStorage.clear();
@@ -127,17 +142,60 @@ describe('Register: saving workshops before payment', () => {
     expect(checkout.mounts).toBe(0);
   });
 
-  it('brings picks back after a closed tab, and registers them after payment', async () => {
+  it('needs the terms accepted before saving, so before paying', async () => {
+    renderWithQueryClient(<Register />);
+    await choose(1, 'Alpha'); await choose(2, 'Gamma'); await choose(3, 'Delta');
+    saveOnly();
+    expect(await screen.findByText('Agree to the terms and conditions.')).toBeInTheDocument();
+    expect(puts()).toHaveLength(0);
+  });
+
+  it('registers restored picks on payment, with no Register button to press', async () => {
     server.picks = [pick(11), pick(21), pick(31)];
     renderWithQueryClient(<Register />);
     expect(await screen.findByText('Your workshops are saved')).toBeInTheDocument();
     await screen.findByTestId('checkout');
+    expect(screen.queryByRole('button', { name: 'Register' })).toBeNull();
 
-    await act(async () => checkout.complete!({ orderId: '555' }));
-    await screen.findByText(/Payment Received/);
+    await pay();
+    await waitFor(() => expect(push).toHaveBeenCalledWith('/my-fact/dashboard'));
+    expect(verifies()).toHaveLength(1);
+    expect(registrations()).toHaveLength(0);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('lets someone finish by hand when a workshop fills up while they pay', async () => {
+    server.picks = [pick(11), pick(21), pick(31)];
+    server.fillsUp = 11;
+    renderWithQueryClient(<Register />);
+    await screen.findByTestId('checkout');
+    await pay();
+
+    expect(await screen.findByText('Alpha is full. Pick another Session 1 workshop.')).toBeInTheDocument();
+    expect(screen.getByText(/We have received your payment! Don't purchase again\. Alpha is full\./)).toBeInTheDocument();
+    expect(screen.queryByTestId('checkout')).toBeNull();
+    expect(push).not.toHaveBeenCalled();
+
+    await choose(1, 'Beta');
     submit();
     await waitFor(() => expect(registrations()).toHaveLength(1));
-    expect(registrations()[0].body).toMatchObject({ workshop_1_id: 11, workshop_2_id: 21, workshop_3_id: 31 });
+    expect(registrations()[0].body).toMatchObject({ workshop_1_id: '12', workshop_2_id: '21', workshop_3_id: '31' });
+  });
+
+  it('retries an unconfirmed order once on the next visit', async () => {
+    localStorage.setItem('fact-eventbrite-order:a@a.com', '555');
+    server.picks = [pick(11), pick(21), pick(31)];
+    server.verifyError = true;
+    const { unmount } = renderWithQueryClient(<Register />);
+    expect(await screen.findByText(/Could not verify order with Eventbrite/)).toBeInTheDocument();
+    expect(verifies()).toHaveLength(1);
+    expect(checkout.mounts).toBe(0);
+    unmount();
+
+    server.verifyError = false;
+    renderWithQueryClient(<Register />);
+    await waitFor(() => expect(push).toHaveBeenCalledWith('/my-fact/dashboard'));
+    expect(verifies()).toHaveLength(2);
   });
 
   it('hides, but never remounts, checkout while changing workshops', async () => {
