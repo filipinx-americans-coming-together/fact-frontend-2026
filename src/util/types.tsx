@@ -56,6 +56,8 @@ export interface WorkshopData {
     title: string;
     facilitators: string[] | null;
     registrationCount : number;
+    /** Seats set aside for people who are checking out right now. */
+    heldCount?: number;
     description: string;
     location: number;
 }
