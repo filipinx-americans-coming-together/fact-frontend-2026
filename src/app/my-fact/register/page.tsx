@@ -36,6 +36,9 @@ import ExistingOrderPanel, { DifferentEmailOrderLink } from "@/components/ui/Exi
 import { useFindMyOrder } from "@/hooks/api/useFindMyOrder";
 import { NO_WORKSHOPS_TICKET_TYPE, wrongTicketMessage } from "@/util/tickets";
 import { useRegistrationFlag } from "@/hooks/api/useRegistrationFlag";
+import { useWorkshopPicks } from "@/hooks/api/useWorkshopPicks";
+import SavedPicksPanel from "@/components/ui/SavedPicksPanel";
+import { collectPickIds, picksAreReady, picksToIds, TECH_TIME_TITLE } from "@/util/workshopPicks";
 
 export default function Register() {
     return (
@@ -73,7 +76,7 @@ const performerOptions = [
 function RegisterForm() {
     const { register, isSuccess, isPending, error } = useRegister();
     const { user, isLoading, error : userError } = useUser();
-    const { flag: workshop3Full } = useRegistrationFlag("workshop-3-full");
+    const { flag: workshop3Full, isLoading: workshop3FullLoading } = useRegistrationFlag("workshop-3-full");
     const { flag: newReg } = useRegistrationFlag("new-registration");
     const { verifyPaymentAsync, isPending: verifyPending } = useVerifyPayment();
     const { status: delegateStatus, isLoading: delegateStatusLoading } = useDelegateStatus();
@@ -117,13 +120,34 @@ function RegisterForm() {
     const { orders: existingOrders, isLoading: existingOrdersLoading } = useFindMyOrder(
         !!userEmail && !delegateStatusLoading && delegateStatus?.payment_status !== "paid"
     );
+    const { picks, isLoading: picksLoading, savePicks, isSaving, saveError } = useWorkshopPicks(userEmail);
     const [showCheckoutAnyway, setShowCheckoutAnyway] = useState(false);
     const [linkError, setLinkError] = useState<string | null>(null);
     // Don't mount checkout until we know whether this delegate already paid
     // (backend status), already has an order saved in this browser, or
     // already bought one with this email on Eventbrite.
-    const checkoutReady = savedOrderChecked && !delegateStatusLoading && !existingOrdersLoading;
+    const checkoutReady =
+        savedOrderChecked && !delegateStatusLoading && !existingOrdersLoading && !picksLoading && !workshop3FullLoading;
     const showExistingOrders = existingOrders.length > 0 && !showCheckoutAnyway;
+
+    // Workshops are saved on the server before checkout opens, so paying and
+    // then losing the page can't lose them.
+    const performerActSession: number | undefined = isPerformer
+        ? performerOptions.find((opt) => opt.value === performerSession.performer_id)?.session
+        : undefined;
+    const session3Open = workshop3Full?.value !== true;
+    const pickerSessions = session3Open || performerActSession === 2 ? [1, 2, 3] : [1, 2];
+    const [editingPicks, setEditingPicks] = useState(false);
+    const [pickError, setPickError] = useState<string | null>(null);
+    const picksReady = picksAreReady(picks, session3Open ? [1, 2, 3] : [1, 2]);
+    const showPicker = !picksReady || editingPicks;
+    // Once open, checkout stays mounted and is only hidden: unmounting it
+    // would throw away a payment in progress (see EventbriteCheckout).
+    const [checkoutOpened, setCheckoutOpened] = useState(false);
+    const pickDefault = (session: number) => {
+        const pick = picks.find((p) => p.session === session);
+        return pick && !pick.problem && pick.title !== TECH_TIME_TITLE ? pick.workshop_id.toString() : undefined;
+    };
 
     const router = useRouter();
     const [formData, setFormData] = useState<{ [key: string]: any }>({
@@ -158,6 +182,26 @@ function RegisterForm() {
         }
         setSavedOrderChecked(true);
     }, [userEmail]);
+
+    useEffect(() => {
+        if (picksReady) setCheckoutOpened(true);
+        // Performers get a different ticket, so remember that after a reload.
+        if (picks.some((pick) => pick.title === TECH_TIME_TITLE)) setIsPerformer(true);
+    }, [picks, picksReady]);
+
+    const handleSavePicks = () => {
+        const ids = collectPickIds(formData, pickerSessions);
+        if (isPerformer && performerActSession === undefined) {
+            setPickError("Select your Variety Show act.");
+            return;
+        }
+        if (!ids) {
+            setPickError("Pick a workshop for each session.");
+            return;
+        }
+        setPickError(null);
+        savePicks(ids, { onSuccess: () => setEditingPicks(false) });
+    };
 
     // Verifies the order server-side (POST /registration/verify-payment/)
     // — payment_status is never set by anything the browser says, only by
@@ -265,13 +309,23 @@ function RegisterForm() {
                             return;
                         }
                         if (!orderId) {
-                            setClientError("Complete EventBrite checkout before continuing");
+                            setClientError(
+                                showPicker
+                                    ? "Save your workshops, then complete checkout before continuing"
+                                    : "Complete EventBrite checkout before continuing"
+                            );
                             return;
                         }
                         if (!(await verifyOrder(orderId))) return;
                     }
 
-                    register({ f_name : user?.user.first_name, l_name: user?.user.last_name, email: user?.user.email, workshop_1_id: formData.workshop_1_id, workshop_2_id:formData.workshop_2_id, workshop_3_id:formData.workshop_3_id } as registrationProps);
+                    const ids = showPicker ? collectPickIds(formData, pickerSessions) : picksToIds(picks);
+                    if (!ids) {
+                        setClientError("Pick a workshop for each session.");
+                        return;
+                    }
+
+                    register({ f_name : user?.user.first_name, l_name: user?.user.last_name, email: user?.user.email, ...ids } as registrationProps);
                 }}
                 isLoading={isPending || verifyPending}
                 errorMessage={clientError || error?.message}
@@ -301,61 +355,81 @@ function RegisterForm() {
                     className="underline hover:text-[var(--violet-800)]"
                 >Browse Workshops</Link>
 
-                <div className="flex self-start items-center gap-2">
-                    <input
-                        type="checkbox"
-                        checked={isPerformer}
-                        onChange={(e) => setIsPerformer(e.target.checked)}
-                        id="performer"
-                    />
-                    <span>I am a Variety Show performer</span>
-                </div>
+                {picksLoading || workshop3FullLoading ? (
+                    <div className="w-fit mx-auto"><LoadingCircle /></div>
+                ) : !showPicker ? (
+                    <SavedPicksPanel picks={picks} onChange={() => setEditingPicks(true)} />
+                ) : (
+                    <>
+                        {picks.filter((pick) => pick.problem).map((pick) => (
+                            <p key={pick.session} role="alert" className="text-sm text-center text-red-600">
+                                {pick.problem}. Pick another Session {pick.session} workshop.
+                            </p>
+                        ))}
 
-                {isPerformer && <SearchableSelect
-                    id="performer_id"
-                    label="Select your Variety Show Act"
-                    setState={setPerformerSession}
-                    options={performerOptions}
-                    placeholder=""
-                />}
+                        <div className="flex self-start items-center gap-2">
+                            <input
+                                type="checkbox"
+                                checked={isPerformer}
+                                onChange={(e) => setIsPerformer(e.target.checked)}
+                                id="performer"
+                            />
+                            <label htmlFor="performer">I am a Variety Show performer</label>
+                        </div>
 
-                {isPerformer && performerOptions.find((opt) => opt.value === performerSession.performer_id)?.session === 0 && techTimes?.length ?  
-                    <SearchableSelect 
-                        id="workshop_1_id"
-                        label="Session 1 (Performer)"
-                        setState={setFormData}
-                        placeholder=""
-                        options={techTimes.filter((wks) => wks.session === 1).map((wks) => ({ value: wks.id.toString(), label: "Performer Tech Time" })) } /> : <WorkshopSelect
-                    session={1}
-                    id="workshop_1_id"
-                    setState={setFormData}
-                />}
-                {isPerformer && performerOptions.find((opt) => opt.value === performerSession.performer_id)?.session === 1 && techTimes?.length ?  
-                    <SearchableSelect 
-                        id="workshop_2_id"
-                        label="Session 2 (Performer)"
-                        setState={setFormData}
-                        placeholder=""
-                        options={techTimes.filter((wks) => wks.session === 2).map((wks) => ({ value: wks.id.toString(), label: "Performer Tech Time" })) } /> : <WorkshopSelect
-                    session={2}
-                    id="workshop_2_id"
-                    setState={setFormData}
-                />}
-                {isPerformer && performerOptions.find((opt) => opt.value === performerSession.performer_id)?.session === 2 && techTimes?.length ?  
-                    <SearchableSelect 
-                        id="workshop_3_id"
-                        label="Session 3 (Performer)"
-                        setState={setFormData}
-                        placeholder=""
-                        options={techTimes.filter((wks) => wks.session === 3).map((wks) => ({ value: wks.id.toString(), label: "Performer Tech Time" })) } /> : 
-                delegateStatus?.payment_status === "paid" && workshop3Full?.value === false ?     
-                    <WorkshopSelect
-                    session={3}
-                    id="workshop_3_id"
-                    setState={setFormData}
-                    /> : <p className="text-sm">Session 3 workshops are full. Registration for Session 1 & 2 workshops is available at a discounted price.</p>}
+                        {isPerformer && <SearchableSelect
+                            id="performer_id"
+                            label="Select your Variety Show Act"
+                            setState={setPerformerSession}
+                            options={performerOptions}
+                            placeholder=""
+                        />}
 
-                
+                        {pickerSessions.map((session) =>
+                            performerActSession === session - 1 && techTimes?.length ? (
+                                <SearchableSelect
+                                    key={`tech-${session}`}
+                                    id={`workshop_${session}_id`}
+                                    label={`Session ${session} (Performer)`}
+                                    setState={setFormData}
+                                    placeholder=""
+                                    options={techTimes
+                                        .filter((wks) => wks.session === session)
+                                        .map((wks) => ({ value: wks.id.toString(), label: "Performer Tech Time" }))}
+                                />
+                            ) : (
+                                <WorkshopSelect
+                                    key={`workshop-${session}`}
+                                    session={session}
+                                    id={`workshop_${session}_id`}
+                                    setState={setFormData}
+                                    defaultValue={pickDefault(session)}
+                                />
+                            )
+                        )}
+                        {!session3Open && (
+                            <p className="text-sm">Session 3 workshops are full. Registration for Session 1 & 2 workshops is available at a discounted price.</p>
+                        )}
+
+                        {/* After paying, Register sends the menus' picks itself. */}
+                        {!checkoutLocked && (
+                            <div className="w-full flex flex-col items-center gap-2 text-center">
+                                <button type="button" onClick={handleSavePicks} disabled={isSaving} className="pill pill--ink">
+                                    {isSaving ? "Saving..." : "Save my workshops"}
+                                </button>
+                                {(pickError || saveError) && (
+                                    <div role="alert" className="text-sm text-red-600">
+                                        <p>{pickError || saveError?.message}</p>
+                                        {!pickError && getErrorCode(saveError) && (
+                                            <p className="text-xs">Error code: {getErrorCode(saveError)}</p>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </>
+                )}
+
                 <div className="static flex items-start gap-1">
                     <div>
                     <input
@@ -490,7 +564,10 @@ function RegisterForm() {
                             onShowCheckout={() => setShowCheckoutAnyway(true)}
                         />
                     )}
-                    {!checkoutLocked && checkoutReady && !showExistingOrders && <div className="w-full">
+                    {!checkoutLocked && checkoutReady && !showExistingOrders && showPicker && (
+                        <p className="text-sm text-center font-[550]">Save your workshops to open checkout.</p>
+                    )}
+                    {!checkoutLocked && checkoutReady && !showExistingOrders && checkoutOpened && <div className="w-full" style={showPicker ? { display: "none" } : undefined}>
                     <div className="font-bold text-center">Checkout</div>
                     <br/>
                     <div className="text-center text-sm font-[550]">Note: you must press the Register button at the bottom of the page after completing checkout for your registration to be processed.</div>

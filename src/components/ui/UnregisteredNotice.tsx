@@ -5,6 +5,8 @@ import LoadingCircle from "@/components/icons/LoadingCircle";
 import { orderEnding } from "@/components/ui/ExistingOrderPanel";
 import { useDelegateStatus } from "@/hooks/api/useDelegateStatus";
 import { useFindMyOrder } from "@/hooks/api/useFindMyOrder";
+import { useWorkshopPicks } from "@/hooks/api/useWorkshopPicks";
+import { picksAreReady } from "@/util/workshopPicks";
 import { NO_WORKSHOPS_TICKET_TYPE, wrongTicketMessage } from "@/util/tickets";
 import { useRegistrationFlag } from "@/hooks/api/useRegistrationFlag";
 
@@ -24,6 +26,7 @@ export default function UnregisteredNotice({ email }: { email?: string }) {
     const { status, isLoading: statusLoading } = useDelegateStatus();
     const isPaid = status?.payment_status === "paid";
     const { orders, isLoading: ordersLoading } = useFindMyOrder(!statusLoading && !isPaid);
+    const { picks } = useWorkshopPicks(isPaid ? email : undefined);
     const { flag: newReg } = useRegistrationFlag("new-registration");
 
     if (statusLoading || (!isPaid && ordersLoading)) {
@@ -35,6 +38,19 @@ export default function UnregisteredNotice({ email }: { email?: string }) {
             <div className={PANEL} style={PANEL_STYLE}>
                 <p className="font-bold">Payment Received</p>
                 <p className="text-sm">{wrongTicketMessage(null)}</p>
+            </div>
+        );
+    }
+
+    if (isPaid && picksAreReady(picks, [1, 2])) {
+        return (
+            <div className={PANEL} style={PANEL_STYLE}>
+                <p className="font-bold">Payment Received</p>
+                <p className="text-sm">
+                    We&apos;ve received your payment and your workshops are saved. One step left: press Register on
+                    the next page to claim your seats.
+                </p>
+                <Link href="/my-fact/register" className="pill pill--ink">Finish registering</Link>
             </div>
         );
     }
