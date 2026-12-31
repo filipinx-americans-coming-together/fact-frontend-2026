@@ -8,9 +8,10 @@ export interface registrationProps {
     f_name: string;
     l_name: string;
     email: string;
-    workshop_1_id: string;
-    workshop_2_id: string;
-    workshop_3_id: string;
+    workshop_1_id: string | number;
+    workshop_2_id: string | number;
+    /** Left out when Session 3 is closed. */
+    workshop_3_id?: string | number;
 }
 
 async function fetchRegister(props: registrationProps): Promise<{
@@ -82,6 +83,8 @@ export function useRegister() {
         },
 
         onSuccess: (data) => queryClient.setQueryData(["active-user"], data),
+        // A saved pick may have filled up; reload them so the page can say which.
+        onError: () => queryClient.invalidateQueries({ queryKey: ["workshop-picks"] }),
     });
 
     return { data, error, isPending, register, isSuccess };

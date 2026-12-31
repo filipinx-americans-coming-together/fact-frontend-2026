@@ -13,6 +13,8 @@ const mockStatus = vi.fn();
 const mockOrders = vi.fn();
 vi.mock('../../src/hooks/api/useDelegateStatus', () => ({ useDelegateStatus: () => mockStatus() }));
 vi.mock('../../src/hooks/api/useFindMyOrder', () => ({ useFindMyOrder: () => mockOrders() }));
+const mockPicks = vi.fn();
+vi.mock('../../src/hooks/api/useWorkshopPicks', () => ({ useWorkshopPicks: () => mockPicks() }));
 vi.mock('../../src/components/formatting/UserAgenda', () => ({ default: () => null }));
 vi.mock('../../src/components/formatting/WorkshopCard', () => ({ default: () => null }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }), usePathname: () => '/my-fact/dashboard' }));
@@ -31,6 +33,7 @@ describe('Dashboard', () => {
   beforeEach(() => {
     mockStatus.mockReturnValue({ status: { is_authenticated: true, payment_status: 'unpaid' }, isLoading: false });
     mockOrders.mockReturnValue({ orders: [], isLoading: false });
+    mockPicks.mockReturnValue({ picks: [] });
   });
 
   afterEach(() => {
@@ -61,6 +64,18 @@ describe('Dashboard', () => {
     mockUser.mockReturnValue(user([{ workshop: 1 }]));
     render(<Dashboard />);
     expect(document.querySelector('[aria-current="step"]')).toHaveTextContent("Step 3: You're In!");
+  });
+
+  it('sends a paid delegate with saved workshops to finish registering', () => {
+    mockUser.mockReturnValue(user([]));
+    mockStatus.mockReturnValue({ status: { is_authenticated: true, payment_status: 'paid', ticket_type: 'bundle' }, isLoading: false });
+    mockPicks.mockReturnValue({
+      picks: [1, 2].map((session) => ({ session, workshop_id: session, title: `W${session}`, problem: null })),
+    });
+    render(<Dashboard />);
+
+    expect(screen.getByText(/your workshops are saved/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Finish registering' })).toHaveAttribute('href', '/my-fact/register');
   });
 
   it('tells a paid delegate with no workshops to pick them, not to buy', () => {
