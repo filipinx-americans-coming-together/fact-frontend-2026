@@ -37,6 +37,7 @@ import { useFindMyOrder } from "@/hooks/api/useFindMyOrder";
 import { NO_WORKSHOPS_TICKET_TYPE, wrongTicketMessage } from "@/util/tickets";
 import { useRegistrationFlag } from "@/hooks/api/useRegistrationFlag";
 import { useWorkshopPicks } from "@/hooks/api/useWorkshopPicks";
+import { useIsHeld } from "@/hooks/useHold";
 import SavedPicksPanel from "@/components/ui/SavedPicksPanel";
 import { collectPickIds, picksAreReady, picksToIds, TECH_TIME_TITLE } from "@/util/workshopPicks";
 
@@ -120,7 +121,7 @@ function RegisterForm() {
     const { orders: existingOrders, isLoading: existingOrdersLoading } = useFindMyOrder(
         !!userEmail && !delegateStatusLoading && delegateStatus?.payment_status !== "paid"
     );
-    const { picks, isLoading: picksLoading, savePicks, isSaving, saveError } = useWorkshopPicks(userEmail);
+    const { picks, holdEndsAt, isLoading: picksLoading, savePicks, isSaving, saveError } = useWorkshopPicks(userEmail);
     const [showCheckoutAnyway, setShowCheckoutAnyway] = useState(false);
     const [linkError, setLinkError] = useState<string | null>(null);
     // Don't mount checkout until we know whether this delegate already paid
@@ -144,6 +145,9 @@ function RegisterForm() {
     const [agreedToTerms, setAgreedToTerms] = useState(false);
     const picksReady = picksAreReady(picks, session3Open ? [1, 2, 3] : [1, 2]);
     const showPicker = !picksReady || editingPicks;
+    // Checkout is only usable while the seats are held for them.
+    const isHeld = useIsHeld(holdEndsAt);
+    const canPay = !showPicker && isHeld;
     // Once open, checkout stays mounted and is only hidden: unmounting it
     // would throw away a payment in progress (see EventbriteCheckout).
     const [checkoutOpened, setCheckoutOpened] = useState(false);
@@ -187,11 +191,11 @@ function RegisterForm() {
     }, [userEmail]);
 
     useEffect(() => {
-        if (picksReady) setCheckoutOpened(true);
+        if (picksReady && isHeld) setCheckoutOpened(true);
         if (picks.length) setAgreedToTerms(true);
         // Performers get a different ticket, so remember that after a reload.
         if (picks.some((pick) => pick.title === TECH_TIME_TITLE)) setIsPerformer(true);
-    }, [picks, picksReady]);
+    }, [picks, picksReady, isHeld]);
 
     const handleSavePicks = () => {
         const ids = collectPickIds(formData, pickerSessions);
@@ -387,7 +391,15 @@ function RegisterForm() {
                 {picksLoading || workshop3FullLoading ? (
                     <div className="w-fit mx-auto"><LoadingCircle /></div>
                 ) : !showPicker ? (
-                    <SavedPicksPanel picks={picks} onChange={() => setEditingPicks(true)} />
+                    <SavedPicksPanel
+                        picks={picks}
+                        onChange={() => setEditingPicks(true)}
+                        hold={checkoutLocked ? "paid" : isHeld ? "held" : "ended"}
+                        holdEndsAt={holdEndsAt}
+                        onHoldAgain={() => savePicks(picksToIds(picks))}
+                        isHolding={isSaving}
+                        errorMessage={saveError?.message}
+                    />
                 ) : (
                     <>
                         {picks.filter((pick) => pick.problem).map((pick) => (
@@ -433,6 +445,7 @@ function RegisterForm() {
                                     id={`workshop_${session}_id`}
                                     setState={setFormData}
                                     defaultValue={pickDefault(session)}
+                                    ownHeldIds={isHeld ? picks.map((pick) => pick.workshop_id) : []}
                                 />
                             )
                         )}
@@ -545,7 +558,7 @@ function RegisterForm() {
                         {!checkoutLocked && (
                             <div className="w-full flex flex-col items-center gap-2 text-center">
                                 <button type="button" onClick={handleSavePicks} disabled={isSaving} className="pill pill--ink">
-                                    {isSaving ? "Saving..." : "Save my workshops"}
+                                    {isSaving ? "Saving..." : "Save and hold my seats"}
                                 </button>
                                 {(pickError || saveError) && (
                                     <div role="alert" className="text-sm text-red-600">
@@ -599,7 +612,7 @@ function RegisterForm() {
                     {!checkoutLocked && checkoutReady && !showExistingOrders && showPicker && (
                         <p className="text-sm text-center font-[550]">Save your workshops to open checkout.</p>
                     )}
-                    {!checkoutLocked && checkoutReady && !showExistingOrders && checkoutOpened && <div className="w-full" style={showPicker ? { display: "none" } : undefined}>
+                    {!checkoutLocked && checkoutReady && !showExistingOrders && checkoutOpened && <div className="w-full" style={canPay ? undefined : { display: "none" }}>
                     <div className="font-bold text-center">Checkout</div>
                     <br/>
                     <div className="text-center text-sm font-[550]">You&apos;ll be registered automatically once you pay. Stay on this page until you see your dashboard.</div>

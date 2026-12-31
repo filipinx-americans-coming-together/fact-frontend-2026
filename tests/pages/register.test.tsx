@@ -41,7 +41,7 @@ const pick = (id: number, problem: string | null = null) => {
   return { session: w.session, workshop_id: id, title: w.title, problem };
 };
 
-let server: { picks: any[]; paid: boolean; registered: boolean; verifyError: boolean; fillsUp: number | null; session3Full: boolean; putError: null | { status: number; message: string } };
+let server: { picks: any[]; hold: number; paid: boolean; registered: boolean; verifyError: boolean; fillsUp: number | null; session3Full: boolean; putError: null | { status: number; message: string } };
 let requests: { method: string; path: string; body: any }[];
 
 function fakeFetch(url: string, init: any = {}) {
@@ -62,9 +62,10 @@ function fakeFetch(url: string, init: any = {}) {
   if (path === '/registration/delegates/me/picks/') {
     if (method === 'PUT') {
       if (server.putError) return json({ message: server.putError.message }, server.putError.status);
+      server.hold = 900;
       server.picks = Object.values(body).map((id) => pick(Number(id)));
     }
-    return json({ picks: server.picks });
+    return json({ picks: server.picks, hold_seconds_left: server.hold });
   }
   if (path === '/registration/delegates/') return json(me);
   if (path === '/registration/delegate-status/')
@@ -97,7 +98,7 @@ const agree = () => {
   const box = document.getElementById('terms-conditions') as HTMLInputElement;
   if (!box.checked) fireEvent.click(box);
 };
-const saveOnly = () => fireEvent.click(screen.getByRole('button', { name: 'Save my workshops' }));
+const saveOnly = () => fireEvent.click(screen.getByRole('button', { name: 'Save and hold my seats' }));
 const save = () => { agree(); saveOnly(); };
 const verifies = () => requests.filter((r) => r.path === '/registration/verify-payment/');
 const pay = () => act(async () => checkout.complete!({ orderId: '555' }));
@@ -107,7 +108,7 @@ const registrations = () => requests.filter((r) => r.path === '/registration/del
 
 describe('Register: saving workshops before payment', () => {
   beforeEach(() => {
-    server = { picks: [], paid: false, registered: false, verifyError: false, fillsUp: null, session3Full: false, putError: null };
+    server = { picks: [], hold: 900, paid: false, registered: false, verifyError: false, fillsUp: null, session3Full: false, putError: null };
     requests = [];
     checkout.mounts = 0;
     localStorage.clear();
@@ -128,7 +129,7 @@ describe('Register: saving workshops before payment', () => {
     await choose(2, 'Gamma');
     await choose(3, 'Delta');
     save();
-    expect(await screen.findByText('Your workshops are saved')).toBeInTheDocument();
+    expect(await screen.findByText('Your seats are held')).toBeInTheDocument();
     expect(puts()[0].body).toEqual({ workshop_1_id: '11', workshop_2_id: '21', workshop_3_id: '31' });
     expect(screen.getByTestId('checkout')).toBeVisible();
   });
@@ -153,7 +154,7 @@ describe('Register: saving workshops before payment', () => {
   it('registers restored picks on payment, with no Register button to press', async () => {
     server.picks = [pick(11), pick(21), pick(31)];
     renderWithQueryClient(<Register />);
-    expect(await screen.findByText('Your workshops are saved')).toBeInTheDocument();
+    expect(await screen.findByText('Your seats are held')).toBeInTheDocument();
     await screen.findByTestId('checkout');
     expect(screen.queryByRole('button', { name: 'Register' })).toBeNull();
 
@@ -208,7 +209,7 @@ describe('Register: saving workshops before payment', () => {
     await choose(1, 'Beta');
     expect(screen.getByTestId('checkout')).not.toBeVisible();
     save();
-    await screen.findByText('Your workshops are saved');
+    await screen.findByText('Your seats are held');
     expect(screen.getByTestId('checkout')).toBeVisible();
     expect(puts()[0].body).toEqual({ workshop_1_id: '12', workshop_2_id: '21', workshop_3_id: '31' });
     expect(checkout.mounts).toBe(mounts);
@@ -221,7 +222,7 @@ describe('Register: saving workshops before payment', () => {
     expect(checkout.mounts).toBe(0);
     await choose(1, 'Beta');
     save();
-    await screen.findByText('Your workshops are saved');
+    await screen.findByText('Your seats are held');
     expect(puts()[0].body).toEqual({ workshop_1_id: '12', workshop_2_id: '21', workshop_3_id: '31' });
   });
 
@@ -231,7 +232,7 @@ describe('Register: saving workshops before payment', () => {
     expect(await screen.findByText(/Session 3 workshops are full/)).toBeInTheDocument();
     await choose(1, 'Alpha'); await choose(2, 'Gamma');
     save();
-    await screen.findByText('Your workshops are saved');
+    await screen.findByText('Your seats are held');
     expect(puts()[0].body).toEqual({ workshop_1_id: '11', workshop_2_id: '21' });
   });
 
@@ -239,7 +240,7 @@ describe('Register: saving workshops before payment', () => {
     server.paid = true;
     renderWithQueryClient(<Register />);
     await screen.findByText(/Payment Received/);
-    expect(screen.queryByRole('button', { name: 'Save my workshops' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Save and hold my seats' })).toBeNull();
     await choose(1, 'Alpha'); await choose(2, 'Gamma'); await choose(3, 'Delta');
     submit();
     await waitFor(() => expect(registrations()).toHaveLength(1));
@@ -264,7 +265,56 @@ describe('Register: saving workshops before payment', () => {
     fireEvent.click(await screen.findByText('Purple Cakes'));
     await choose(1, 'Performer Tech Time');
     save();
-    await screen.findByText('Your workshops are saved');
+    await screen.findByText('Your seats are held');
     expect(puts()[0].body.workshop_1_id).toBe('19');
+  });
+
+  it('closes checkout when the hold ends, and reopens the same one when held again', async () => {
+    server.picks = [pick(11), pick(21), pick(31)];
+    server.hold = 1;
+    renderWithQueryClient(<Register />);
+    await screen.findByTestId('checkout');
+    const mounts = checkout.mounts;
+    expect(screen.getByRole('button', { name: 'I need more time' })).toBeInTheDocument();
+
+    expect(await screen.findByText('Your seats are no longer held', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.getByTestId('checkout')).not.toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hold my seats again' }));
+    expect(await screen.findByText('Your seats are held')).toBeInTheDocument();
+    expect(screen.getByRole('timer')).toHaveTextContent(/^1[45]:\d\d$/);
+    expect(screen.queryByRole('button', { name: 'I need more time' })).toBeNull();
+    expect(screen.getByTestId('checkout')).toBeVisible();
+    expect(checkout.mounts).toBe(mounts);
+    expect(puts()[0].body).toEqual({ workshop_1_id: 11, workshop_2_id: 21, workshop_3_id: 31 });
+  });
+
+  it('asks for the hold again on a later visit instead of opening checkout', async () => {
+    server.picks = [pick(11), pick(21), pick(31)];
+    server.hold = 0;
+    renderWithQueryClient(<Register />);
+    expect(await screen.findByText('Your seats are no longer held')).toBeInTheDocument();
+    expect(checkout.mounts).toBe(0);
+  });
+
+  it('asks for a new workshop when the seat was taken after the hold ended', async () => {
+    server.picks = [pick(11), pick(21), pick(31)];
+    server.hold = 0;
+    renderWithQueryClient(<Register />);
+    const again = await screen.findByRole('button', { name: 'Hold my seats again' });
+    server.putError = { status: 409, message: 'Alpha is full' };
+    server.picks = [pick(11, 'Alpha is full'), pick(21), pick(31)];
+    fireEvent.click(again);
+    expect(await screen.findByText('Alpha is full. Pick another Session 1 workshop.')).toBeInTheDocument();
+    expect(checkout.mounts).toBe(0);
+  });
+
+  it('shows no timer once someone has paid', async () => {
+    server.picks = [pick(11), pick(21), pick(31)];
+    server.paid = true;
+    renderWithQueryClient(<Register />);
+    expect(await screen.findByText('Your workshops are saved')).toBeInTheDocument();
+    expect(screen.queryByRole('timer')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Register' })).toBeInTheDocument();
   });
 });

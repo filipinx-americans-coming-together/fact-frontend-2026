@@ -13,6 +13,8 @@ interface WorkshopSelectProps {
     required?: boolean;
     labels?: boolean;
     disabled?: boolean;
+    /** Workshops this delegate is holding a seat in, which don't count as taken. */
+    ownHeldIds?: number[];
 }
 
 const session_labels = [ "Awareness Workshops", "Personal Growth Workshops", "Professional Skill Workshops" ];
@@ -34,6 +36,7 @@ function WorkshopSelect({
     required = true,
     labels = true,
     disabled = false,
+    ownHeldIds = [],
 }: WorkshopSelectProps) {
     const { workshops, isLoading, error } = useWorkshops();
     const { locations, isLoading: isLoadingLocs, error: errorLocs } = useLocations();
@@ -66,11 +69,15 @@ function WorkshopSelect({
                     )
                     .map((workshop) => {
                         const loc = locations?.filter((location: LocationData) => location.id == workshop.location)[0]
+                        const taken =
+                            workshop.registrationCount +
+                            (workshop.heldCount ?? 0) -
+                            (workshop.heldCount && ownHeldIds.includes(workshop.id) ? 1 : 0);
                         // console.log(workshop.title, userRegistration?.length && userRegistration[session-1].workshop !== workshop.id )
                         return {
-                            label: `${workshop.title} ${loc?.capacity ? (workshop.registrationCount >= 0.9*loc.capacity ? (workshop.registrationCount >= loc.capacity ? "(Full)" : "(Low Seats)"): "") : ""}`,
+                            label: `${workshop.title} ${loc?.capacity ? (taken >= 0.9*loc.capacity ? (taken >= loc.capacity ? "(Full)" : "(Low Seats)"): "") : ""}`,
                             value: workshop.id.toString(),
-                            disabled: loc?.capacity ? (workshop.registrationCount >= loc.capacity && (userRegistration?.length ? userRegistration[session-1].workshop !== workshop.id : true)) : false
+                            disabled: loc?.capacity ? (taken >= loc.capacity && (userRegistration?.length ? userRegistration[session-1].workshop !== workshop.id : true)) : false
                         };
                     })}
             />

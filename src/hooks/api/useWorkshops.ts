@@ -47,7 +47,7 @@ async function fetchWorkshops(): Promise<WorkshopData[]> {
     return formatted_data;
 }
 
-async function fetchRegistrationCount({id} : {id: number}): Promise<{ registrations: number }> {
+async function fetchRegistrationCount({id} : {id: number}): Promise<{ registrations: number; held: number }> {
     // json format num_registrations: number
     let json;
 
@@ -72,9 +72,7 @@ async function fetchRegistrationCount({id} : {id: number}): Promise<{ registrati
             throw new Error(message);
         }
     }
-    const registrations = json.registrations;
-
-    return registrations
+    return { registrations: json.registrations, held: json.seats_held ?? 0 };
 }
 
 export function useWorkshopsTech(): {
@@ -139,7 +137,8 @@ export function useWorkshops(): {
     // combine results
     if (workshops && counts) {
         for (let i = 0; i < workshops.length; i++) {
-            workshops[i].registrationCount = counts.data[i];
+            workshops[i].registrationCount = counts.data[i]?.registrations;
+            workshops[i].heldCount = counts.data[i]?.held;
         }
     }
 
